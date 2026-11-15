@@ -14,25 +14,28 @@ FrameKurabe is a Windows PowerShell tool for comparing selected frames from mult
 - Optional frame-delay alignment uses these bundled tools:
   - `MPV\mpv.exe`
   - `scenedetect\scenedetect.exe`
-- Optional slow.pics upload uses the bundled browser drivers to automate a visible private-browsing window:
+- Optional slow.pics and Pixhost uploads use the bundled browser drivers to automate a visible private-browsing window:
   - `geckodriver\geckodriver.exe`
   - `chromedriver\chromedriver.exe` — also bundled for Chrome users
 
-Keep the folder contents together if moving the tool to another location. The script checks for FFmpeg, AvsPmod, and the FFMS2 plugin at startup. Firefox or Google Chrome is required only if slow.pics upload is selected; Firefox is preferred when installed, otherwise Chrome is used in Incognito mode. The browser itself must be installed, but users do not need to install a WebDriver separately. A ChromeDriver matching the installed Chrome build is selected from the bundled driver or downloaded automatically from Google's official Chrome for Testing service and cached under the current user's LocalAppData. Internet access is needed only when neither the bundled nor cached driver matches Chrome. The launcher runs PowerShell with `-NoProfile` and `-ExecutionPolicy Bypass`; no system-wide execution-policy change is needed.
+Keep the folder contents together if moving the tool to another location. Video workflows check for FFmpeg, AvsPmod, and the FFMS2 plugin at startup; direct Pixhost upload does not require them. Firefox or Google Chrome is required only if a site upload is selected; Firefox is preferred when installed, otherwise Chrome is used in Incognito mode. The browser itself must be installed, but users do not need to install a WebDriver separately. A ChromeDriver matching the installed Chrome build is selected from the bundled driver or downloaded automatically from Google's official Chrome for Testing service and cached under the current user's LocalAppData. Internet access is needed only when neither the bundled nor cached driver matches Chrome. The launcher runs PowerShell with `-NoProfile` and `-ExecutionPolicy Bypass`; no system-wide execution-policy change is needed.
 
 ## Usage
 
 1. Double-click `Run_FrameKurabe.bat`.
-2. Enter an output directory, or press Enter to use the current user's Pictures folder. The directory is created if it does not exist. Paths can be quoted or dragged into the console.
-3. Enter the number of video files to compare. The minimum is two.
-4. Drag and drop each video into the console, pressing Enter after each path. Quoted paths are accepted. Each selected file must be distinct.
-5. The script opens **only the first video** in AvsPmod. Its frame-number overlay displays **zero-based** indices: the first frame is `0`, the next is `1`, and so on.
-6. The preview opens independently. You can leave it running while you enter frame numbers in the console; the script does not wait for it to close.
-7. Enter how many frame indices to export, then enter each index. Indices must be non-negative whole numbers and cannot be duplicated in the list.
-8. The script exports each chosen index from every selected video in both formats.
-9. After export, choose whether to upload the TIFFs to slow.pics. If uploading, enter a comparison title and an optional custom column title for each video (press Enter to use that video's filename).
+2. Select a startup mode:
+   - **Compare videos** — the existing multi-video workflow, exporting TIFF and PNG screenshots with optional slow.pics and Pixhost uploads.
+   - **Export PNG frames and upload to Pixhost** — choose one video, select frame numbers, export PNG screenshots, then choose whether to upload them.
+   - **Upload existing images to Pixhost** — choose a folder of screenshots and upload them without opening a video.
+3. For either video mode, enter an output directory or press Enter to use the current user's Pictures folder. Paths can be quoted or dragged into the console. Direct Pixhost upload skips this prompt.
+4. In comparison mode, enter the number of videos (minimum two) and drag each distinct video into the console. In PNG export mode, drag in the single video to export.
+5. The video modes open the video in AvsPmod. Its overlay shows **zero-based** frame indices: the first frame is `0`, the next is `1`, and so on. The preview stays open while you enter the frame count and indices.
+6. Enter how many frame indices to export, then enter each index. Indices must be non-negative whole numbers and cannot be duplicated in the list.
+7. Comparison mode exports every chosen index from every video in both TIFF and PNG. PNG export mode writes only PNG screenshots from the selected video.
+8. After export, comparison mode offers slow.pics and Pixhost uploads. PNG export mode offers to upload the new screenshots to Pixhost. Existing-image mode asks for the image directory immediately.
+9. Pixhost lists the supported images and asks for confirmation before submitting. With exactly two videos, comparison mode defaults to the second video's PNG folder when you leave the folder prompt blank.
 
-If an index is outside a video's available frames, FFmpeg will not produce the expected image and the script reports an export error. The index must be valid for every selected video.
+If an index is outside a video's available frames, FFmpeg will not produce the expected image and the script reports an export error. In comparison mode, the index must be valid for every selected video.
 
 ## Aligning videos with frame delays
 
@@ -72,6 +75,8 @@ The image filename pattern is:
 
 Filenames contain no timestamp. The extension-specific output folders keep the two image formats separated. Exporting the same frames again produces the same names and asks before overwriting existing images.
 
+The PNG-export Pixhost mode creates only the `<video filename>.png` folder and uses the same `<video base name>_<frame number>.png` filenames.
+
 ## Uploading to slow.pics
 
 After a successful export, you can optionally upload the TIFFs to slow.pics. FrameKurabe opens Firefox in private-browsing mode when Firefox is installed; otherwise it opens Chrome in Incognito mode. It automates the visible comparison form. Each selected source frame becomes a row, each input video becomes a column, and the column titles are editable. Aligned videos use their mapped TIFF frame while the row label remains the selected source frame number.
@@ -79,6 +84,12 @@ After a successful export, you can optionally upload the TIFFs to slow.pics. Fra
 The upload sets visibility to **Only by link**, enables image optimization, selects **WEBP**, and clicks slow.pics' **Save** control for each changed dropdown. It then verifies the title, row labels, column labels, settings, and selected TIFF count before submitting. FrameKurabe uses the browser's normal page and form interactions; it does not extract browser tokens or call slow.pics upload endpoints directly. If a browser security check appears, complete it in Firefox; the script waits for the comparison form and resumes automatically. After submission, it detects the comparison URL from slow.pics' `/c/<id>` page and prints it. Local TIFF and PNG exports remain in the selected output directory; temporary TIFF staging files are removed only after the browser confirms upload completion.
 
 The staged files are named and ordered so slow.pics' Batch upload can build the intended grid. If the browser rejects a request, the upload stalls, or the form changes, FrameKurabe reports the failure and keeps the staging folder for troubleshooting; original exports are never removed.
+
+## Uploading to Pixhost
+
+Pixhost upload is available after comparison export, after the PNG-only export mode, or as a standalone startup mode for already-exported screenshots. FrameKurabe opens Firefox in private-browsing mode when Firefox is installed; otherwise it opens Chrome in Incognito mode. Standalone upload asks for a directory. Comparison mode can default to the second video's PNG folder when exactly two videos were compared. The upload includes supported GIF, PNG, JPG, WebP, and AVIF files directly inside that folder (not subdirectories), sorted by filename. The script lists the files and asks for confirmation before submitting; Pixhost's 10 MB per-image limit is checked before the browser opens.
+
+The visible Pixhost form is set to **Family-safe** with a maximum thumbnail size of **300 px**. FrameKurabe verifies the selected settings and queued files before starting the upload. After Pixhost exposes a BBCode result for every uploaded image, the script prints the codes and copies them, one per line, to the clipboard. Original image files remain unchanged. If the browser upload or result extraction fails, the error is reported and the Pixhost page is checked before trying again to avoid duplicate uploads.
 
 ## Image formats and FFmpeg behavior
 
@@ -105,8 +116,8 @@ The versions below are the Windows x64 builds currently included in `tools`. Avs
 | FFMS2 | 5.0 | Frame-accurate video source plugin used by AviSynth+ | [FFMS2 releases](https://github.com/FFMS/ffms2/releases) | [MSVC archive](https://github.com/FFMS/ffms2/releases/download/5.0/ffms2-5.0-msvc.7z) — use the `x64` files |
 | MPV | 0.42.0 | Side-by-side manual frame alignment | [MPV releases](https://github.com/mpv-player/mpv/releases) | [Windows x64 full build](https://github.com/mpv-player/mpv/releases/download/v0.42.0/mpv-v0.42.0-x86_64-w64-mingw32-full.zip) |
 | PySceneDetect | 0.7.3 | Suggests scene-cut frame numbers for alignment | [PySceneDetect releases](https://github.com/Breakthrough/PySceneDetect/releases) | [Windows x64 bundle](https://github.com/Breakthrough/PySceneDetect/releases/download/v0.7.3/PySceneDetect-0.7.3-win64.zip) |
-| Mozilla geckodriver | 0.37.1 | Drives the visible Firefox UI for optional slow.pics uploads | [geckodriver releases](https://github.com/mozilla/geckodriver/releases) | [Windows x64 archive](https://github.com/mozilla/geckodriver/releases/download/v0.37.1/geckodriver-v0.37.1-win64.zip) |
-| ChromeDriver | 157.0.8103.50 | Drives the visible Chrome UI for optional slow.pics uploads; matching versions are downloaded automatically when needed | [Chrome for Testing](https://googlechromelabs.github.io/chrome-for-testing/) | [Windows x64 archive](https://storage.googleapis.com/chrome-for-testing-public/157.0.8103.50/win64/chromedriver-win64.zip) |
+| Mozilla geckodriver | 0.37.1 | Drives the visible Firefox UI for optional slow.pics and Pixhost uploads | [geckodriver releases](https://github.com/mozilla/geckodriver/releases) | [Windows x64 archive](https://github.com/mozilla/geckodriver/releases/download/v0.37.1/geckodriver-v0.37.1-win64.zip) |
+| ChromeDriver | 157.0.8103.50 | Drives the visible Chrome UI for optional slow.pics and Pixhost uploads; matching versions are downloaded automatically when needed | [Chrome for Testing](https://googlechromelabs.github.io/chrome-for-testing/) | [Windows x64 archive](https://storage.googleapis.com/chrome-for-testing-public/157.0.8103.50/win64/chromedriver-win64.zip) |
 
 ### Updating the bundled tools
 
@@ -119,8 +130,8 @@ The versions below are the Windows x64 builds currently included in `tools`. Avs
    - `tools\FFMS2\ffms2.dll`
    - `tools\MPV\mpv.exe`
    - `tools\scenedetect\scenedetect.exe` and its bundled `_internal` dependencies
-   - `tools\geckodriver\geckodriver.exe` (slow.pics browser upload)
-   - `tools\chromedriver\chromedriver.exe` (slow.pics upload in Chrome; automatic matching download is used for other Chrome builds)
+   - `tools\geckodriver\geckodriver.exe` (Firefox uploads to slow.pics and Pixhost)
+   - `tools\chromedriver\chromedriver.exe` (Chrome uploads to slow.pics and Pixhost; automatic matching download is used for other Chrome builds)
 4. Use matching x64 builds. Update dependent packages together when a release changes compatibility requirements (especially AviSynth+/FFMS2 and PySceneDetect's bundled runtime).
 5. Preserve the package license notices. The current notices are `tools\AvsPmod\copying.txt`, `tools\AviSynth\LICENSE.html`, `tools\FFMS2\COPYING.GPLv3`, `tools\MPV\LICENSE.GPL`, `tools\scenedetect\LICENSE`, `tools\geckodriver\LICENSE`, `tools\chromedriver\LICENSE`, and `tools\ffmpeg-LICENSE`.
 6. Smoke-test preview loading, MPV's frame-number OSD, scene detection, and a TIFF/PNG export before replacing the previous working tools. Keep a backup until those checks pass.
@@ -128,6 +139,7 @@ The versions below are the Windows x64 builds currently included in `tools`. Avs
 ## Troubleshooting
 
 - **Missing FFmpeg:** Confirm `tools\ffmpeg.exe` is present.
+- **Tool executable is invalid or reported as a Git LFS pointer:** Install Git LFS and run `git lfs pull` from the repository folder to download the actual bundled executables.
 - **Missing preview components:** Confirm the local `tools` directory contains the required AvsPmod, AviSynth, and FFMS2 files. The expected layout is documented above.
 - **Scene detection fails:** Confirm `scenedetect\scenedetect.exe` can open the first video. The exporter now displays PySceneDetect's captured error output to help diagnose unsupported or damaged inputs.
 - **Preview fails to load a video:** Check that FFMS2/AviSynth can decode the input and that its path is valid. The preview uses `FFVideoSource` and `ShowFrameNumber`.
