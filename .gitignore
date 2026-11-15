@@ -1,0 +1,6 @@
+# AvsPmod session state and generated backups
+tools/AvsPmod/**/*.ses
+tools/AvsPmod/**/SessionBackups/
+tools/AvsPmod/**/*.bak
+tools/AvsPmod/**/*.backup
+tools/AvsPmod/**/*~
