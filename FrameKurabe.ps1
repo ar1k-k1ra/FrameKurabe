@@ -11,6 +11,30 @@ $sceneDetectPath = Join-Path $toolsPath 'scenedetect\scenedetect.exe'
 $geckoDriverPath = Join-Path $toolsPath 'geckodriver\geckodriver.exe'
 $chromeDriverPath = Join-Path $toolsPath 'chromedriver\chromedriver.exe'
 
+function Test-GitLfsPointerFile {
+    param([string]$Path)
+
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        return $false
+    }
+
+    $reader = [System.IO.StreamReader]::new($Path)
+    try {
+        return $reader.ReadLine() -eq 'version https://git-lfs.github.com/spec/v1'
+    }
+    finally {
+        $reader.Dispose()
+    }
+}
+
+function Assert-ExecutableNotGitLfsPointer {
+    param([string]$Path)
+
+    if (Test-GitLfsPointerFile -Path $Path) {
+        throw "The tool at '$Path' is only a Git LFS pointer, not its executable. Install Git LFS, then run 'git lfs pull' from '$PSScriptRoot' to download the bundled tools."
+    }
+}
+
 function Read-PositiveInteger {
     param([string]$Prompt, [int]$Minimum = 1)
 
@@ -42,6 +66,75 @@ function Read-VideoPath {
     }
 }
 
+function Read-PixhostImageDirectory {
+    param([string]$DefaultDirectory)
+
+    while ($true) {
+        $prompt = 'Enter the directory containing images'
+        if (-not [string]::IsNullOrWhiteSpace($DefaultDirectory)) {
+            $prompt += " (press Enter for the encode PNG folder: $DefaultDirectory)"
+        }
+        $directoryInput = (Read-Host $prompt).Trim()
+        if ($directoryInput.Length -ge 2 -and $directoryInput[0] -eq '"' -and $directoryInput[$directoryInput.Length - 1] -eq '"') {
+            $directoryInput = $directoryInput.Substring(1, $directoryInput.Length - 2)
+        }
+
+        if ([string]::IsNullOrWhiteSpace($directoryInput)) {
+            if ([string]::IsNullOrWhiteSpace($DefaultDirectory)) {
+                Write-Host 'Enter a directory path.' -ForegroundColor Yellow
+                continue
+            }
+            $directoryInput = $DefaultDirectory
+        }
+
+        if (Test-Path -LiteralPath $directoryInput -PathType Container) {
+            return Get-Item -LiteralPath $directoryInput
+        }
+        Write-Host 'That path is not a directory. Try again.' -ForegroundColor Yellow
+    }
+}
+
+function Get-PixhostImageFiles {
+    param([System.IO.DirectoryInfo]$Directory)
+
+    $supportedExtensions = @('.avif', '.gif', '.jpg', '.jpeg', '.png', '.webp')
+    $imageFiles = @(
+        Get-ChildItem -LiteralPath $Directory.FullName -File -ErrorAction Stop |
+            Where-Object { $supportedExtensions -contains $_.Extension.ToLowerInvariant() } |
+            Sort-Object Name
+    )
+    if ($imageFiles.Count -eq 0) {
+        throw "No Pixhost-supported images were found directly in '$($Directory.FullName)'. Supported formats are GIF, PNG, JPG, WebP, and AVIF."
+    }
+
+    return Assert-PixhostImageFiles -ImageFiles ([System.IO.FileInfo[]]$imageFiles)
+}
+
+function Assert-PixhostImageFiles {
+    param([System.IO.FileInfo[]]$ImageFiles)
+
+    if ($ImageFiles.Count -eq 0) {
+        throw 'No images were selected for Pixhost upload.'
+    }
+
+    $supportedExtensions = @('.avif', '.gif', '.jpg', '.jpeg', '.png', '.webp')
+    $unsupportedFiles = @($ImageFiles | Where-Object { $supportedExtensions -notcontains $_.Extension.ToLowerInvariant() })
+    if ($unsupportedFiles.Count -gt 0) {
+        throw "Pixhost does not support these files: $(($unsupportedFiles | ForEach-Object Name) -join ', ')."
+    }
+
+    $maximumBytes = 10000000
+    $oversizedFiles = @($ImageFiles | Where-Object { $_.Length -gt $maximumBytes })
+    if ($oversizedFiles.Count -gt 0) {
+        $fileDetails = $oversizedFiles | ForEach-Object {
+            "'$($_.Name)' ($([Math]::Round($_.Length / 1MB, 2)) MB)"
+        }
+        throw "Pixhost allows images up to 10 MB each. These files are too large: $($fileDetails -join ', '). Reduce their size or choose another directory."
+    }
+
+    return $ImageFiles
+}
+
 function ConvertTo-AvsString {
     param([string]$Value)
 
@@ -60,6 +153,24 @@ function Read-YesNo {
             return $false
         }
         Write-Host 'Enter Y or N.' -ForegroundColor Yellow
+    }
+}
+
+function Read-WorkflowMode {
+    Write-Host ''
+    Write-Host 'Choose what you want to do:' -ForegroundColor Cyan
+    Write-Host '  1. Compare videos (export TIFF and PNG; optional uploads)'
+    Write-Host '  2. Export PNG frames from one video and upload to Pixhost'
+    Write-Host '  3. Upload existing images to Pixhost'
+
+    while ($true) {
+        $choice = (Read-Host 'Select 1, 2, or 3').Trim()
+        switch ($choice) {
+            '1' { return 'comparison' }
+            '2' { return 'pixhost-export' }
+            '3' { return 'pixhost-upload' }
+            default { Write-Host 'Enter 1, 2, or 3.' -ForegroundColor Yellow }
+        }
     }
 }
 
@@ -300,7 +411,8 @@ function Get-CompatibleChromeDriverPath {
     $chromeBuild = $Matches[0]
     $chromeBuildPrefix = ($chromeBuild -split '\.')[0..2] -join '.'
 
-    if (Test-Path -LiteralPath $chromeDriverPath -PathType Leaf) {
+    if ((Test-Path -LiteralPath $chromeDriverPath -PathType Leaf) -and
+        -not (Test-GitLfsPointerFile -Path $chromeDriverPath)) {
         $bundledVersionText = (& $chromeDriverPath --version 2>$null | Select-Object -First 1)
         if ($bundledVersionText -match 'ChromeDriver\s+(\d+\.\d+\.\d+\.\d+)') {
             $bundledBuildPrefix = ($Matches[1] -split '\.')[0..2] -join '.'
@@ -431,7 +543,7 @@ function Find-SlowPicsWebDriverElement {
         -Body @{ using = $Using; value = $Value }
     $elementId = $response.value.'element-6066-11e4-a52e-4f735466cecf'
     if ([string]::IsNullOrWhiteSpace([string]$elementId)) {
-        throw "The browser could not find a slow.pics form element: $Value"
+        throw "The browser could not find a form element: $Value"
     }
     return [string]$elementId
 }
@@ -496,13 +608,13 @@ return document.querySelector(arguments[0])?.value;
         catch {
             $lastError = $_.Exception.Message
             if ($lastError -notmatch '(?i)stale element|no such element|not found in the current frame') {
-                throw "Could not set the slow.pics form field '$Selector'. $lastError"
+                throw "Could not set the browser form field '$Selector'. $lastError"
             }
         }
         Start-Sleep -Milliseconds 150
     }
 
-    throw "Could not reliably set the slow.pics form field '$Selector' after several attempts. $lastError"
+    throw "Could not reliably set the browser form field '$Selector' after several attempts. $lastError"
 }
 
 function Set-SlowPicsWebDriverSelect {
@@ -711,6 +823,7 @@ function Start-SlowPicsBrowserUiUpload {
             $driverName = 'ChromeDriver'
             $selectedDriverPath = Get-CompatibleChromeDriverPath -ChromePath $browserPath
         }
+        Assert-ExecutableNotGitLfsPointer -Path $selectedDriverPath
 
         $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
         $listener.Start()
@@ -942,6 +1055,447 @@ return {
             }
             $driverProcess.Dispose()
         }
+    }
+}
+
+function Start-PixhostBrowserUpload {
+    param([System.IO.FileInfo[]]$ImageFiles)
+
+    if ($ImageFiles.Count -eq 0) {
+        throw 'No images were selected for Pixhost upload.'
+    }
+
+    $stagingDirectory = Join-Path $env:TEMP ('FrameKurabe_pixhost_upload_' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $stagingDirectory -ErrorAction Stop | Out-Null
+    $stagedImagePaths = @()
+    try {
+        for ($index = 0; $index -lt $ImageFiles.Count; $index++) {
+            $imageFile = $ImageFiles[$index]
+            $stagedName = $imageFile.Name
+            $stagedPath = Join-Path $stagingDirectory $stagedName
+            if ($stagedPath.Length -ge 240) {
+                $stagedName = '{0:D4}{1}' -f ($index + 1), $imageFile.Extension
+                $stagedPath = Join-Path $stagingDirectory $stagedName
+            }
+            try {
+                New-Item -ItemType HardLink -Path $stagedPath -Target $imageFile.FullName -ErrorAction Stop | Out-Null
+            }
+            catch {
+                Copy-Item -LiteralPath $imageFile.FullName -Destination $stagedPath -ErrorAction Stop
+            }
+            $stagedImagePaths += $stagedPath
+        }
+    }
+    catch {
+        try {
+            Remove-Item -LiteralPath $stagingDirectory -Recurse -Force -ErrorAction Stop
+        }
+        catch {
+            Write-Warning "Could not remove incomplete Pixhost upload staging files at '$stagingDirectory'. $($_.Exception.Message)"
+        }
+        throw
+    }
+
+    $driverProcess = $null
+    $sessionCreated = $false
+    $uploadStarted = $false
+    $uploadResult = $null
+    try {
+        $browserName = 'Mozilla Firefox'
+        $driverName = 'geckodriver'
+        $firefoxPath = $null
+        try {
+            $firefoxPath = Get-InstalledFirefoxPath
+        }
+        catch {
+            if ($_.Exception.Message -ne 'Firefox was not found.') {
+                throw
+            }
+        }
+        if ($null -ne $firefoxPath) {
+            if (-not (Test-Path -LiteralPath $geckoDriverPath -PathType Leaf)) {
+                throw "Mozilla geckodriver is missing: $geckoDriverPath"
+            }
+            $browserPath = $firefoxPath
+            $selectedDriverPath = $geckoDriverPath
+        }
+        else {
+            $browserPath = Get-InstalledChromePath
+            $browserName = 'Google Chrome'
+            $driverName = 'ChromeDriver'
+            $selectedDriverPath = Get-CompatibleChromeDriverPath -ChromePath $browserPath
+        }
+        Assert-ExecutableNotGitLfsPointer -Path $selectedDriverPath
+
+        $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+        $listener.Start()
+        $driverPort = $listener.LocalEndpoint.Port
+        $listener.Stop()
+
+        $driverArguments = if ($null -ne $firefoxPath) {
+            @('--host', '127.0.0.1', '--port', [string]$driverPort, '--log', 'error')
+        }
+        else {
+            @("--port=$driverPort", '--log-level=SEVERE')
+        }
+        $driverProcess = Start-Process -FilePath $selectedDriverPath `
+            -ArgumentList $driverArguments `
+            -WindowStyle Hidden -PassThru -ErrorAction Stop
+        $script:slowPicsWebDriverBaseUri = 'http://127.0.0.1:{0}' -f $driverPort
+
+        $driverReady = $false
+        for ($attempt = 0; $attempt -lt 100; $attempt++) {
+            if ($driverProcess.HasExited) {
+                throw "$driverName exited before startup completed (exit code $($driverProcess.ExitCode))."
+            }
+            try {
+                $status = Invoke-RestMethod -Uri ($script:slowPicsWebDriverBaseUri + '/status') `
+                    -Method Get -TimeoutSec 2 -ErrorAction Stop
+                if ($status.value.ready) {
+                    $driverReady = $true
+                    break
+                }
+            }
+            catch {
+                Start-Sleep -Milliseconds 200
+            }
+        }
+        if (-not $driverReady) {
+            throw "$driverName did not become ready within 20 seconds."
+        }
+
+        $browserCapabilities = @{
+            browserName = if ($null -ne $firefoxPath) { 'firefox' } else { 'chrome' }
+            pageLoadStrategy = 'eager'
+        }
+        if ($null -ne $firefoxPath) {
+            $browserCapabilities['moz:firefoxOptions'] = @{
+                binary = $browserPath
+                prefs = @{ 'browser.privatebrowsing.autostart' = $true }
+            }
+        }
+        else {
+            $browserCapabilities['goog:chromeOptions'] = @{
+                binary = $browserPath
+                args = @('--incognito', '--no-first-run', '--no-default-browser-check')
+            }
+        }
+        $capabilities = @{
+            capabilities = @{
+                alwaysMatch = $browserCapabilities
+            }
+        }
+        $session = Invoke-SlowPicsWebDriver -Method 'POST' -Path '/session' -Body $capabilities
+        $script:slowPicsWebDriverSessionId = [string]$session.value.sessionId
+        if ([string]::IsNullOrWhiteSpace($script:slowPicsWebDriverSessionId)) {
+            throw "$browserName WebDriver did not return a session ID."
+        }
+        $sessionCreated = $true
+
+        $null = Invoke-SlowPicsWebDriver -Method 'POST' `
+            -Path ("/session/{0}/url" -f $script:slowPicsWebDriverSessionId) `
+            -Body @{ url = 'https://pixhost.to/' }
+        Write-Host "Opened Pixhost in a private $browserName window and preparing the upload form..." -ForegroundColor Cyan
+
+        $formReady = $false
+        for ($attempt = 0; $attempt -lt 90; $attempt++) {
+            $pageState = Invoke-SlowPicsWebDriverScript -Script @'
+return {
+    ready: document.readyState,
+    hasForm: !!document.querySelector('input[type="file"]') &&
+        !!document.querySelector('#upload-settings-open') &&
+        !!document.querySelector('#ctype_safe'),
+    title: document.title,
+    text: (document.body && document.body.innerText || '').slice(0, 1000)
+};
+'@
+            if ($pageState.hasForm) {
+                $formReady = $true
+                break
+            }
+            if ($pageState.text -match '(?i)cloudflare|verify you are human|checking your browser|attention required') {
+                Write-Host "The private $browserName window needs a security check. Complete it in the browser; FrameKurabe will continue automatically when the upload form appears." -ForegroundColor Yellow
+            }
+            Start-Sleep -Seconds 2
+        }
+        if (-not $formReady) {
+            throw "The Pixhost upload form did not load in $browserName. Current page title: $($pageState.title)."
+        }
+
+        $settingsButton = Find-SlowPicsWebDriverElement -Using 'css selector' -Value '#upload-settings-open'
+        $null = Invoke-SlowPicsWebDriver -Method 'POST' `
+            -Path ("/session/{0}/element/{1}/click" -f $script:slowPicsWebDriverSessionId, $settingsButton) `
+            -Body @{}
+        $settingsState = Invoke-SlowPicsWebDriverScript -Script @'
+const slider = document.querySelector('[role="dialog"] input[type="range"]');
+if (!slider) return { found: false };
+slider.value = String(arguments[0]);
+slider.dispatchEvent(new Event('input', { bubbles: true }));
+slider.dispatchEvent(new Event('change', { bubbles: true }));
+return { found: true, value: slider.value };
+'@ -Arguments @(300)
+        if (-not $settingsState.found -or $settingsState.value -ne '300') {
+            throw 'Pixhost did not accept the requested 300 px maximum thumbnail size.'
+        }
+        $saveSettings = Find-SlowPicsWebDriverElement -Using 'xpath' -Value "//button[normalize-space(.)='Save']"
+        $null = Invoke-SlowPicsWebDriver -Method 'POST' `
+            -Path ("/session/{0}/element/{1}/click" -f $script:slowPicsWebDriverSessionId, $saveSettings) `
+            -Body @{}
+        $settingsClosed = $false
+        for ($attempt = 0; $attempt -lt 50; $attempt++) {
+            $settingsClosed = Invoke-SlowPicsWebDriverScript -Script @'
+const dialog = document.querySelector('[role="dialog"]');
+return !dialog || dialog.getClientRects().length === 0;
+'@
+            if ($settingsClosed) {
+                break
+            }
+            Start-Sleep -Milliseconds 100
+        }
+        if (-not $settingsClosed) {
+            throw 'Pixhost did not close its settings dialog after saving the thumbnail size.'
+        }
+        $null = Invoke-SlowPicsWebDriverScript -Script @'
+document.querySelector('#upload-settings-open').click();
+return true;
+'@
+        $savedThumbnailSize = Invoke-SlowPicsWebDriverScript -Script @'
+return document.querySelector('[role="dialog"] input[type="range"]')?.value;
+'@
+        if ($savedThumbnailSize -ne '300') {
+            throw "Pixhost did not retain the 300 px thumbnail setting (observed $savedThumbnailSize)."
+        }
+        $settingsClosed = Invoke-SlowPicsWebDriverScript -Script @'
+const close = document.querySelector('[role="dialog"] button[title="Close"]');
+if (!close) return false;
+close.click();
+return true;
+'@
+        if (-not $settingsClosed) {
+            throw 'Could not close the Pixhost settings dialog after verifying the thumbnail size.'
+        }
+
+        $initialFormState = Invoke-SlowPicsWebDriverScript -Script @'
+return {
+    termsAccepted: !!document.querySelector('#tos')?.checked,
+    familySafe: !!document.querySelector('#ctype_safe')?.checked
+};
+'@
+        if (-not $initialFormState.termsAccepted) {
+            $termsAccepted = Invoke-SlowPicsWebDriverScript -Script @'
+const terms = document.querySelector('#tos');
+if (!terms) return false;
+terms.click();
+return terms.checked;
+'@
+            if (-not $termsAccepted) {
+                throw 'Pixhost did not accept the Terms of Service confirmation.'
+            }
+        }
+        if (-not $initialFormState.familySafe) {
+            $familySafe = Invoke-SlowPicsWebDriverScript -Script @'
+const familySafe = document.querySelector('#ctype_safe');
+if (!familySafe) return false;
+familySafe.click();
+return familySafe.checked;
+'@
+            if (-not $familySafe) {
+                throw 'Pixhost did not accept the Family-safe content type.'
+            }
+        }
+
+        $uploadElement = Find-SlowPicsWebDriverElement -Using 'css selector' -Value 'input[type="file"]'
+        $allImagePaths = $stagedImagePaths -join "`n"
+        $uploadKeys = [System.Collections.Generic.List[string]]::new()
+        for ($index = 0; $index -lt $allImagePaths.Length; $index++) {
+            if ([char]::IsHighSurrogate($allImagePaths[$index]) -and
+                ($index + 1) -lt $allImagePaths.Length -and
+                [char]::IsLowSurrogate($allImagePaths[$index + 1])) {
+                $uploadKeys.Add($allImagePaths.Substring($index, 2))
+                $index++
+            }
+            else {
+                $uploadKeys.Add([string]$allImagePaths[$index])
+            }
+        }
+        $null = Invoke-SlowPicsWebDriver -Method 'POST' `
+            -Path ("/session/{0}/element/{1}/value" -f $script:slowPicsWebDriverSessionId, $uploadElement) `
+            -Body @{ text = $allImagePaths; value = @($uploadKeys.ToArray()) }
+
+        $expectedNames = @($stagedImagePaths | ForEach-Object { [System.IO.Path]::GetFileName($_) })
+        $queuedCount = 0
+        for ($attempt = 0; $attempt -lt 120; $attempt++) {
+            $queueState = Invoke-SlowPicsWebDriverScript -Script @'
+const queue = document.querySelector('[aria-label="Upload queue"]');
+const text = queue ? queue.innerText : (document.body && document.body.innerText || '');
+return { text, fileCount: document.querySelector('input[type="file"]')?.files.length || 0 };
+'@
+            $queuedCount = @($expectedNames | Where-Object { $queueState.text.Contains($_) }).Count
+            if ($queuedCount -eq $expectedNames.Count) {
+                break
+            }
+            Start-Sleep -Milliseconds 500
+        }
+        if ($queuedCount -ne $expectedNames.Count) {
+            throw "Pixhost queued $queuedCount of $($expectedNames.Count) selected images. Review the private browser window before trying again."
+        }
+
+        $formState = Invoke-SlowPicsWebDriverScript -Script @'
+return {
+    termsAccepted: !!document.querySelector('#tos')?.checked,
+    familySafe: !!document.querySelector('#ctype_safe')?.checked,
+    files: Array.from(document.querySelector('[aria-label="Upload queue"]')?.querySelectorAll('tr') || [])
+        .map(row => row.innerText)
+        .filter(text => text.trim())
+};
+'@
+        if (-not $formState.termsAccepted -or -not $formState.familySafe) {
+            throw 'Pixhost did not retain the Terms of Service confirmation or Family-safe content type.'
+        }
+
+        $uploadClicked = Invoke-SlowPicsWebDriverScript -Script @'
+const button = document.querySelector('#newuploader_start');
+if (!button || button.classList.contains('ui-state-disabled')) return false;
+button.scrollIntoView({ block: 'center' });
+button.click();
+return true;
+'@
+        if (-not $uploadClicked) {
+            throw 'Pixhost did not enable the Start upload control for the selected images.'
+        }
+        Write-Host ("Verified {0} queued image(s), 300 px thumbnails, and Family-safe content type." -f $ImageFiles.Count) -ForegroundColor Cyan
+        $uploadStarted = $true
+        Write-Host 'Uploading through the visible Pixhost browser form...' -ForegroundColor Cyan
+
+        $uploadState = $null
+        $completionError = $null
+        for ($attempt = 0; $attempt -lt 900; $attempt++) {
+            Start-Sleep -Seconds 2
+            try {
+                $uploadState = Invoke-SlowPicsWebDriverScript -Script @'
+const body = document.body ? document.body.innerText || '' : '';
+const candidates = Array.from(document.querySelectorAll('input, textarea'))
+    .map(element => element.value || element.textContent || '')
+    .filter(value => value.includes('[img]') && /pixhost\./i.test(value));
+const pattern = /\[url=[^\]]+\]\s*\[img\][\s\S]*?\[\/img\]\s*\[\/url\]/gi;
+const codes = Array.from(new Set(candidates.flatMap(value =>
+    Array.from(value.matchAll(pattern), match => match[0].trim())
+)));
+return {
+    url: location.href,
+    title: document.title,
+    text: body.slice(0, 6000),
+    codes
+};
+'@
+            }
+            catch {
+                $completionError = $_.Exception.Message
+                break
+            }
+
+            if ($uploadState.codes.Count -ge $ImageFiles.Count) {
+                break
+            }
+            if (($attempt % 10) -eq 0) {
+                $percent = [Math]::Min(99, [int](100 * ($attempt + 1) / 900))
+                Write-Progress -Activity 'Uploading images through Pixhost browser UI' `
+                    -Status ("{0} of {1} BBCode result(s) detected" -f $uploadState.codes.Count, $ImageFiles.Count) `
+                    -PercentComplete $percent
+            }
+        }
+        Write-Progress -Activity 'Uploading images through Pixhost browser UI' -Completed
+
+        if ($null -eq $uploadState -or $uploadState.codes.Count -lt $ImageFiles.Count) {
+            if (-not [string]::IsNullOrWhiteSpace($completionError)) {
+                throw "The browser session ended before FrameKurabe could read Pixhost's BBCode results. The upload may have completed; check the Pixhost page. Browser error: $completionError"
+            }
+            $pageText = if ($null -ne $uploadState) { $uploadState.text } else { 'No Pixhost page state was returned.' }
+            throw "Pixhost did not expose BBCode for all $($ImageFiles.Count) uploaded image(s). Review the browser page. Page details: $pageText"
+        }
+
+        $imagePageUrl = [regex]::Match([string]$uploadState.codes[0], '\[url=([^\]]+)\]').Groups[1].Value
+        if ([string]::IsNullOrWhiteSpace($imagePageUrl)) {
+            throw 'Pixhost returned BBCode without an image page URL.'
+        }
+        $uploadResult = [pscustomobject]@{
+            Url = $imagePageUrl
+            Bbcodes = [string[]]$uploadState.codes
+        }
+        Write-Host "The private $browserName window will close after Pixhost confirms the upload." -ForegroundColor Cyan
+        return $uploadResult
+    }
+    catch {
+        Write-Host 'Pixhost browser upload did not complete successfully. Original image files remain unchanged.' -ForegroundColor Red
+        throw
+    }
+    finally {
+        if ($sessionCreated) {
+            try {
+                $null = Invoke-SlowPicsWebDriver -Method 'DELETE' `
+                    -Path ("/session/{0}" -f $script:slowPicsWebDriverSessionId) -Body $null
+            }
+            catch {
+                if ($null -eq $uploadResult) {
+                    Write-Warning "Could not close the private $browserName WebDriver session cleanly: $($_.Exception.Message)"
+                }
+            }
+            $script:slowPicsWebDriverSessionId = $null
+        }
+        if ($null -ne $driverProcess) {
+            $driverProcess.Refresh()
+            if (-not $driverProcess.HasExited) {
+                Stop-Process -Id $driverProcess.Id -ErrorAction Stop
+            }
+            $driverProcess.Dispose()
+        }
+        if ($null -ne $uploadResult -or -not $uploadStarted) {
+            try {
+                Remove-Item -LiteralPath $stagingDirectory -Recurse -Force -ErrorAction Stop
+            }
+            catch {
+                Write-Warning "Could not remove temporary Pixhost upload files at '$stagingDirectory'. $($_.Exception.Message)"
+            }
+        }
+        else {
+            Write-Host "Pixhost upload staging files were retained at: $stagingDirectory" -ForegroundColor Yellow
+        }
+    }
+}
+
+function Invoke-PixhostImageUpload {
+    param([System.IO.FileInfo[]]$ImageFiles)
+
+    $ImageFiles = @(Assert-PixhostImageFiles -ImageFiles $ImageFiles)
+
+    Write-Host ''
+    Write-Host ("Found {0} Pixhost-supported image(s):" -f $ImageFiles.Count) -ForegroundColor Cyan
+    foreach ($imageFile in $ImageFiles) {
+        Write-Host ('  {0} ({1:N2} MB)' -f $imageFile.Name, ($imageFile.Length / 1MB))
+    }
+    if (-not (Read-YesNo 'Upload all listed images to Pixhost? (y/n)')) {
+        Write-Host 'Pixhost upload cancelled; no images were submitted.' -ForegroundColor Yellow
+        return
+    }
+
+    $pixhostResult = Start-PixhostBrowserUpload -ImageFiles $ImageFiles
+    $bbcodeText = $pixhostResult.Bbcodes -join [Environment]::NewLine
+
+    Write-Host ''
+    Write-Host ("Pixhost upload complete: {0} image(s)." -f $ImageFiles.Count) -ForegroundColor Green
+    Write-Host "First image page: $($pixhostResult.Url)"
+    Write-Host 'Pixhost BBCode:'
+    Write-Host $bbcodeText
+    try {
+        Set-Clipboard -Value $bbcodeText -ErrorAction Stop
+        $clipboardText = Get-Clipboard -Raw -ErrorAction Stop
+        if ($clipboardText -ne $bbcodeText) {
+            throw 'The clipboard contents did not match the generated BBCode.'
+        }
+        Write-Host 'All BBCode entries were copied to the clipboard.' -ForegroundColor Green
+    }
+    catch {
+        Write-Warning "Pixhost upload succeeded, but copying BBCode to the clipboard failed. The BBCode is printed above. $($_.Exception.Message)"
     }
 }
 
@@ -1377,6 +1931,26 @@ mp.add_key_binding("g", "frame-jump", begin_input)
     [System.IO.File]::WriteAllText($Path, $script, [System.Text.Encoding]::ASCII)
 }
 
+function Start-FrameNumberPreview {
+    param(
+        [System.IO.FileInfo]$Video,
+        [string]$PreviewDirectory
+    )
+
+    $avsPath = Join-Path $PreviewDirectory 'preview.avs'
+    $cachePath = Join-Path $PreviewDirectory 'preview.ffindex'
+    $escapedVideoPath = ConvertTo-AvsString $Video.FullName
+    $escapedCachePath = ConvertTo-AvsString $cachePath
+    $escapedPluginPath = ConvertTo-AvsString $ffms2Path
+    $avsContent = @"
+LoadPlugin("$escapedPluginPath")
+clip = FFVideoSource("$escapedVideoPath", cachefile="$escapedCachePath")
+clip.ShowFrameNumber()
+"@
+    [System.IO.File]::WriteAllText($avsPath, $avsContent, [System.Text.Encoding]::Default)
+    Start-Process -FilePath $avsPmodPath -ArgumentList ('"{0}"' -f $avsPath) -ErrorAction Stop | Out-Null
+}
+
 function Start-ComparisonPlayer {
     param(
         [System.IO.FileInfo]$Video,
@@ -1418,38 +1992,61 @@ function Start-ComparisonPlayer {
     return $process
 }
 
-if (-not (Test-Path -LiteralPath $ffmpegPath -PathType Leaf)) {
-    throw "ffmpeg.exe was not found in the tools folder: $ffmpegPath"
+$workflowMode = Read-WorkflowMode
+if ($workflowMode -ne 'pixhost-upload') {
+    if (-not (Test-Path -LiteralPath $ffmpegPath -PathType Leaf)) {
+        throw "ffmpeg.exe was not found in the tools folder: $ffmpegPath"
+    }
+    Assert-ExecutableNotGitLfsPointer -Path $ffmpegPath
+    if (-not (Test-Path -LiteralPath $avsPmodPath -PathType Leaf)) {
+        throw "AvsPmod.exe was not found: $avsPmodPath"
+    }
+    Assert-ExecutableNotGitLfsPointer -Path $avsPmodPath
+    if (-not (Test-Path -LiteralPath $ffms2Path -PathType Leaf)) {
+        throw "FFMS2's AviSynth plugin was not found: $ffms2Path"
+    }
+    $env:PATH = [string]::Join(';', @(
+        (Join-Path $toolsPath 'AviSynth'),
+        (Join-Path $toolsPath 'FFMS2'),
+        $env:PATH
+    ))
 }
-if (-not (Test-Path -LiteralPath $avsPmodPath -PathType Leaf)) {
-    throw "AvsPmod.exe was not found: $avsPmodPath"
-}
-if (-not (Test-Path -LiteralPath $ffms2Path -PathType Leaf)) {
-    throw "FFMS2's AviSynth plugin was not found: $ffms2Path"
-}
-$env:PATH = [string]::Join(';', @(
-    (Join-Path $toolsPath 'AviSynth'),
-    (Join-Path $toolsPath 'FFMS2'),
-    $env:PATH
-))
 
 $defaultOutputPath = [Environment]::GetFolderPath('MyPictures')
 if ([string]::IsNullOrWhiteSpace($defaultOutputPath)) {
     $defaultOutputPath = Join-Path $HOME 'Pictures'
 }
 
-$previewDirectory = Join-Path ([System.IO.Path]::GetTempPath()) ('FrameKurabe_' + [guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Path $previewDirectory | Out-Null
-$exportTempDirectory = Join-Path ([System.IO.Path]::GetTempPath()) ('FrameKurabeExport_' + [guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Path $exportTempDirectory | Out-Null
+$previewDirectory = $null
+$exportTempDirectory = $null
+if ($workflowMode -ne 'pixhost-upload') {
+    $previewDirectory = Join-Path ([System.IO.Path]::GetTempPath()) ('FrameKurabe_' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $previewDirectory | Out-Null
+    $exportTempDirectory = Join-Path ([System.IO.Path]::GetTempPath()) ('FrameKurabeExport_' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $exportTempDirectory | Out-Null
+}
 
 $exportsCompleted = $false
 try {
     Write-Host ''
-    Write-Host 'FrameKurabe - video frame comparison' -ForegroundColor Cyan
-    Write-Host 'Frame indices are zero-based: the first video frame is 0.'
-    Write-Host 'For each selected frame, the script saves a 16-bit RGB TIFF and a 16-bit RGB PNG.'
+    Write-Host 'FrameKurabe' -ForegroundColor Cyan
+    if ($workflowMode -eq 'comparison') {
+        Write-Host 'Video comparison mode: exports 16-bit TIFF and PNG frames.'
+    }
+    elseif ($workflowMode -eq 'pixhost-export') {
+        Write-Host 'PNG export mode: exports selected frames from one video for Pixhost.'
+    }
+    else {
+        Write-Host 'Pixhost upload mode: uploads images from an existing folder.'
+    }
     Write-Host ''
+
+    if ($workflowMode -eq 'pixhost-upload') {
+        $pixhostDirectory = Read-PixhostImageDirectory -DefaultDirectory $null
+        $pixhostImageFiles = @(Get-PixhostImageFiles -Directory $pixhostDirectory)
+        Invoke-PixhostImageUpload -ImageFiles ([System.IO.FileInfo[]]$pixhostImageFiles)
+        return
+    }
 
     while ($true) {
         $outputPathInput = (Read-Host "Output directory (leave blank for Pictures: $defaultOutputPath)").Trim()
@@ -1479,6 +2076,96 @@ try {
         }
     }
 
+    if ($workflowMode -eq 'pixhost-export') {
+        $video = Read-VideoPath 1
+        $frameCount = Read-PositiveInteger 'How many frame numbers do you want to export?' 1
+
+        Write-Host ''
+        Write-Host 'Opening the video in AvsPmod. The overlay shows zero-based frame indices; you can leave the preview open.' -ForegroundColor Cyan
+        Start-FrameNumberPreview -Video $video -PreviewDirectory $previewDirectory
+
+        $frames = @()
+        $seenFrames = [System.Collections.Generic.HashSet[int]]::new()
+        for ($index = 1; $index -le $frameCount; $index++) {
+            while ($true) {
+                $frame = Read-PositiveInteger "Enter frame number $index (zero-based)" 0
+                if ($seenFrames.Add($frame)) {
+                    $frames += $frame
+                    break
+                }
+                Write-Host 'That frame number is already listed. Enter a different frame.' -ForegroundColor Yellow
+            }
+        }
+        $frames = @($frames | Sort-Object)
+
+        $pngDirectory = Join-Path $outputPath ($video.Name + '.png')
+        $stagingPngDirectory = Join-Path $exportTempDirectory 'pixhost_png'
+        New-Item -ItemType Directory -Path $stagingPngDirectory -Force -ErrorAction Stop | Out-Null
+        $pendingPngs = @()
+        for ($frameIndex = 0; $frameIndex -lt $frames.Count; $frameIndex++) {
+            $frameTag = '{0:D8}' -f $frames[$frameIndex]
+            $stagingFrameTag = '{0:D8}' -f $frameIndex
+            $pendingPngs += [pscustomobject]@{
+                Frame = $frames[$frameIndex]
+                Source = Join-Path $stagingPngDirectory ('frame_{0}.png' -f $stagingFrameTag)
+                Destination = Join-Path $pngDirectory ('{0}_{1}.png' -f $video.BaseName, $frameTag)
+            }
+        }
+
+        $existingPngs = @($pendingPngs | Where-Object { Test-Path -LiteralPath $_.Destination -PathType Leaf })
+        if ($existingPngs.Count -gt 0) {
+            Write-Host ''
+            Write-Host 'Some selected PNG screenshots already exist and would be overwritten.' -ForegroundColor Yellow
+            $overwrite = Read-Host 'Continue and overwrite them? (y/N)'
+            if ($overwrite -notmatch '^(?i)y(es)?$') {
+                Write-Host 'PNG export cancelled.'
+                return
+            }
+        }
+
+        New-Item -ItemType Directory -Path $pngDirectory -Force -ErrorAction Stop | Out-Null
+        $selectExpression = ($frames | ForEach-Object { 'eq(n\,{0})' -f $_ }) -join '+'
+        $filter = '[0:v:0]select={0},format=pix_fmts=rgb48be[png]' -f $selectExpression
+        $pngPattern = Join-Path $stagingPngDirectory 'frame_%08d.png'
+        Write-Host ("Exporting {0} selected PNG screenshot(s) from {1}..." -f $frames.Count, $video.Name) -ForegroundColor Cyan
+        & $ffmpegPath @(
+            '-hide_banner', '-loglevel', 'error', '-nostats', '-y',
+            '-i', $video.FullName,
+            '-filter_complex', $filter,
+            '-map', '[png]',
+            '-frames:v', [string]$frames.Count,
+            '-fps_mode', 'passthrough',
+            '-c:v', 'png',
+            '-pix_fmt', 'rgb48be',
+            '-compression_level', '6',
+            '-f', 'image2',
+            '-start_number', '0',
+            $pngPattern
+        )
+        if ($LASTEXITCODE -ne 0) {
+            throw "FFmpeg failed while exporting PNG screenshots from '$($video.FullName)' (exit code $LASTEXITCODE)."
+        }
+
+        foreach ($pendingPng in $pendingPngs) {
+            if (-not (Test-Path -LiteralPath $pendingPng.Source -PathType Leaf) -or
+                (Get-Item -LiteralPath $pendingPng.Source).Length -eq 0) {
+                throw "No PNG was produced for frame $($pendingPng.Frame) in '$($video.FullName)'. Check that the selected frame exists."
+            }
+        }
+        foreach ($pendingPng in $pendingPngs) {
+            Move-Item -LiteralPath $pendingPng.Source -Destination $pendingPng.Destination -Force -ErrorAction Stop
+        }
+
+        Write-Host ''
+        Write-Host "PNG export complete. Images are in: $pngDirectory" -ForegroundColor Green
+        $exportsCompleted = $true
+        if (Read-YesNo 'Upload these exported PNG screenshots to Pixhost? (y/n)') {
+            $pixhostImageFiles = @($pendingPngs | ForEach-Object { Get-Item -LiteralPath $_.Destination })
+            Invoke-PixhostImageUpload -ImageFiles ([System.IO.FileInfo[]]$pixhostImageFiles)
+        }
+        return
+    }
+
     $fileCount = Read-PositiveInteger 'How many video files do you want to compare?' 2
     $videos = @()
     $seenPaths = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
@@ -1504,6 +2191,8 @@ try {
         if (-not (Test-Path -LiteralPath $sceneDetectPath -PathType Leaf)) {
             throw "scenedetect.exe was not found: $sceneDetectPath"
         }
+        Assert-ExecutableNotGitLfsPointer -Path $mpvPath
+        Assert-ExecutableNotGitLfsPointer -Path $sceneDetectPath
 
         $suggestedFrames = @(Get-SceneCutSuggestions -Video $videos[0] -WorkingDirectory $previewDirectory)
         if ($suggestedFrames.Count -eq 0) {
@@ -1572,19 +2261,7 @@ try {
     Write-Host ''
     Write-Host 'Opening the first video in AvsPmod. The overlay shows zero-based frame indices; you can leave the preview open.' -ForegroundColor Cyan
     $previewVideo = $videos[0]
-    $avsPath = Join-Path $previewDirectory 'preview.avs'
-    $cachePath = Join-Path $previewDirectory 'preview.ffindex'
-    $escapedVideoPath = ConvertTo-AvsString $previewVideo.FullName
-    $escapedCachePath = ConvertTo-AvsString $cachePath
-    $escapedPluginPath = ConvertTo-AvsString $ffms2Path
-
-    $avsContent = @"
-LoadPlugin("$escapedPluginPath")
-clip = FFVideoSource("$escapedVideoPath", cachefile="$escapedCachePath")
-clip.ShowFrameNumber()
-"@
-    [System.IO.File]::WriteAllText($avsPath, $avsContent, [System.Text.Encoding]::Default)
-    Start-Process -FilePath $avsPmodPath -ArgumentList ('"{0}"' -f $avsPath)
+    Start-FrameNumberPreview -Video $previewVideo -PreviewDirectory $previewDirectory
 
     Write-Host ''
     $frameCount = Read-PositiveInteger 'How many frame numbers do you want to export?' 1
@@ -1769,6 +2446,16 @@ clip.ShowFrameNumber()
         Write-Host "slow.pics comparison uploaded: $comparisonUrl" -ForegroundColor Green
         Write-Host 'Share this link to let others view the comparison.'
     }
+
+    if (Read-YesNo 'Upload images to Pixhost? (y/n)') {
+        $defaultPixhostDirectory = $null
+        if ($outputDirectories.Count -eq 2) {
+            $defaultPixhostDirectory = $outputDirectories[1].Png
+        }
+        $pixhostDirectory = Read-PixhostImageDirectory -DefaultDirectory $defaultPixhostDirectory
+        $pixhostImageFiles = @(Get-PixhostImageFiles -Directory $pixhostDirectory)
+        Invoke-PixhostImageUpload -ImageFiles ([System.IO.FileInfo[]]$pixhostImageFiles)
+    }
 }
 catch {
     Write-Host ''
@@ -1779,12 +2466,13 @@ catch {
     if ([string]::IsNullOrWhiteSpace($failureMessage)) {
         $failureMessage = 'An unexpected error occurred. Check the PowerShell error details.'
     }
-    $failureLabel = if ($exportsCompleted) { 'FrameKurabe failed' } else { 'Export failed' }
+    $failureLabel = if ($exportsCompleted -or $workflowMode -eq 'pixhost-upload') { 'FrameKurabe failed' } else { 'Export failed' }
     Write-Host "${failureLabel}: $failureMessage" -ForegroundColor Red
     exit 1
 }
 finally {
-    if (Test-Path -LiteralPath $exportTempDirectory -PathType Container) {
+    if (-not [string]::IsNullOrWhiteSpace($exportTempDirectory) -and
+        (Test-Path -LiteralPath $exportTempDirectory -PathType Container)) {
         Remove-Item -LiteralPath $exportTempDirectory -Recurse -Force
     }
 }
