@@ -159,17 +159,21 @@ function Read-YesNo {
 function Read-WorkflowMode {
     Write-Host ''
     Write-Host 'Choose what you want to do:' -ForegroundColor Cyan
-    Write-Host '  1. Compare videos (export TIFF and PNG; optional uploads)'
-    Write-Host '  2. Export PNG frames from one video and upload to Pixhost'
-    Write-Host '  3. Upload existing images to Pixhost'
+    Write-Host '  1. Compare videos (export TIFF and PNG; optional upload to slow.pics)'
+    Write-Host '  2. Upload existing comparisons to slow.pics'
+    Write-Host '  3. Preview existing comparisons on slow.pics'
+    Write-Host '  4. Export PNG frames from one video and upload to Pixhost'
+    Write-Host '  5. Upload existing images to Pixhost'
 
     while ($true) {
-        $choice = (Read-Host 'Select 1, 2, or 3').Trim()
+        $choice = (Read-Host 'Select 1, 2, 3, 4, or 5').Trim()
         switch ($choice) {
             '1' { return 'comparison' }
-            '2' { return 'pixhost-export' }
-            '3' { return 'pixhost-upload' }
-            default { Write-Host 'Enter 1, 2, or 3.' -ForegroundColor Yellow }
+            '2' { return 'slowpics-upload' }
+            '3' { return 'slowpics-preview' }
+            '4' { return 'pixhost-export' }
+            '5' { return 'pixhost-upload' }
+            default { Write-Host 'Enter 1, 2, 3, 4, or 5.' -ForegroundColor Yellow }
         }
     }
 }
@@ -182,9 +186,126 @@ function Read-RequiredString {
         if (-not [string]::IsNullOrWhiteSpace($value)) {
             return $value
         }
-
         Write-Host 'Enter a value; it cannot be blank.' -ForegroundColor Yellow
     }
+}
+
+function Read-SlowPicsImageDirectory {
+    param([string]$Prompt)
+
+    while ($true) {
+        $directoryInput = (Read-Host $Prompt).Trim()
+        if ($directoryInput.Length -ge 2 -and $directoryInput[0] -eq '"' -and $directoryInput[$directoryInput.Length - 1] -eq '"') {
+            $directoryInput = $directoryInput.Substring(1, $directoryInput.Length - 2)
+        }
+        if (Test-Path -LiteralPath $directoryInput -PathType Container) {
+            return Get-Item -LiteralPath $directoryInput
+        }
+        Write-Host 'That path is not a directory. Try again.' -ForegroundColor Yellow
+    }
+}
+
+function Get-SlowPicsImageSet {
+    param([System.IO.DirectoryInfo]$Directory)
+
+    $files = @(
+        Get-ChildItem -LiteralPath $Directory.FullName -File -ErrorAction Stop |
+            Where-Object { $_.Extension -match '^(?i)\.(png|tif|tiff)$' } |
+            Sort-Object Name
+    )
+    if ($files.Count -eq 0) {
+        throw "No PNG or TIFF screenshots were found directly in '$($Directory.FullName)'."
+    }
+
+    $formats = @($files | ForEach-Object {
+        if ($_.Extension -match '^(?i)\.png$') { 'png' } else { 'tiff' }
+    } | Select-Object -Unique)
+    if ($formats.Count -ne 1) {
+        throw "The screenshot directory '$($Directory.FullName)' mixes PNG and TIFF files. Use one image format per directory."
+    }
+
+    $images = @()
+    $seenFrames = [System.Collections.Generic.HashSet[int]]::new()
+    foreach ($file in $files) {
+        if ($file.BaseName -notmatch '_(\d+)$') {
+            throw "Screenshot '$($file.Name)' must end with an underscore and its frame number, for example 'Video_00000042.png'."
+        }
+        $frame = 0
+        if (-not [int]::TryParse($Matches[1], [ref]$frame)) {
+            throw "The frame number in '$($file.Name)' is outside the supported integer range."
+        }
+        if (-not $seenFrames.Add($frame)) {
+            throw "The screenshot directory '$($Directory.FullName)' contains more than one image for frame $frame."
+        }
+        $images += [pscustomobject]@{ Frame = $frame; File = $file }
+    }
+
+    return [pscustomobject]@{
+        Format = [string]$formats[0]
+        Title = $images[0].File.BaseName -replace '_\d+$', ''
+        Images = @($images | Sort-Object Frame)
+    }
+}
+
+function Read-SlowPicsComparisons {
+    $comparisonCount = Read-PositiveInteger 'How many comparisons do you want to upload?' 1
+    $comparisons = @()
+
+    for ($comparisonIndex = 0; $comparisonIndex -lt $comparisonCount; $comparisonIndex++) {
+        $comparisonNumber = $comparisonIndex + 1
+        $collectionName = Read-RequiredString "Name for slow.pics comparison $comparisonNumber"
+        $columnCount = Read-PositiveInteger "How many files/screenshots are in comparison ${comparisonNumber}? (minimum 2)" 2
+        $sets = @()
+        $titles = @()
+
+        for ($videoIndex = 0; $videoIndex -lt $columnCount; $videoIndex++) {
+            $videoNumber = $videoIndex + 1
+            $directory = Read-SlowPicsImageDirectory -Prompt "Directory for file $videoNumber in comparison $comparisonNumber"
+            $imageSet = Get-SlowPicsImageSet -Directory $directory
+            if ($sets.Count -gt 0 -and $imageSet.Format -ne $sets[0].Format) {
+                throw "All files in comparison $comparisonNumber must use the same format (PNG or TIFF)."
+            }
+            $sets += $imageSet
+
+            $defaultTitle = $imageSet.Title
+            $title = (Read-Host "Column title for $defaultTitle (press Enter for this title)").Trim()
+            if ([string]::IsNullOrWhiteSpace($title)) {
+                $title = $defaultTitle
+            }
+            $titles += $title
+        }
+
+        $frames = @($sets[0].Images | ForEach-Object Frame)
+        $expectedFrames = $frames -join ','
+        for ($videoIndex = 1; $videoIndex -lt $sets.Count; $videoIndex++) {
+            $actualFrames = @($sets[$videoIndex].Images | ForEach-Object Frame) -join ','
+            if ($actualFrames -ne $expectedFrames) {
+                throw "The screenshot folders for comparison $comparisonNumber must contain the same frame numbers."
+            }
+        }
+
+        $pendingExports = @()
+        for ($videoIndex = 0; $videoIndex -lt $sets.Count; $videoIndex++) {
+            foreach ($frameIndex in 0..($frames.Count - 1)) {
+                $pendingExports += [pscustomobject]@{
+                    FrameIndex = $frameIndex
+                    VideoIndex = $videoIndex
+                    Frame = $frames[$frameIndex]
+                    SourcePath = $sets[$videoIndex].Images[$frameIndex].File.FullName
+                }
+            }
+        }
+
+        $comparisons += [pscustomobject]@{
+            CollectionName = $collectionName
+            VideoTitles = [string[]]$titles
+            Frames = [int[]]$frames
+            PendingExports = [object[]]$pendingExports
+            ImageFormat = $sets[0].Format
+        }
+    }
+
+    return $comparisons
 }
 
 function Add-SlowPicsTextField {
@@ -727,7 +848,7 @@ return {
         Start-Sleep -Seconds 1
     }
 
-    throw "slow.pics did not parse the selected TIFFs into the expected grid ($ExpectedRows rows by $ExpectedColumns columns). Review the visible browser form and staged upload files."
+    throw "slow.pics did not parse the selected images into the expected grid ($ExpectedRows rows by $ExpectedColumns columns). Review the visible browser form and staged upload files."
 }
 
 function Get-SlowPicsColumnPrefix {
@@ -748,14 +869,18 @@ function Start-SlowPicsBrowserUiUpload {
         [string]$CollectionName,
         [string[]]$VideoTitles,
         [int[]]$Frames,
-        [object[]]$PendingExports
+        [object[]]$PendingExports,
+        [ValidateSet('png', 'tiff')]
+        [string]$ImageFormat = 'tiff',
+        [switch]$PreviewOnly
     )
 
     if ($PendingExports.Count -ne ($Frames.Count * $VideoTitles.Count)) {
-        throw "The upload requires $($Frames.Count * $VideoTitles.Count) TIFF files, but $($PendingExports.Count) export records were provided."
+        throw "The upload requires $($Frames.Count * $VideoTitles.Count) $($ImageFormat.ToUpperInvariant()) files, but $($PendingExports.Count) image records were provided."
     }
 
-    $stagingDirectory = Join-Path $OutputPath ('FrameKurabe_slowpics_upload_' + [guid]::NewGuid().ToString('N'))
+    $stagingRoot = if ([string]::IsNullOrWhiteSpace($OutputPath)) { $env:TEMP } else { $OutputPath }
+    $stagingDirectory = Join-Path $stagingRoot ('FrameKurabe_slowpics_upload_' + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $stagingDirectory -ErrorAction Stop | Out-Null
     $stagedFiles = @()
     $titleCounts = @{}
@@ -774,16 +899,38 @@ function Start-SlowPicsBrowserUiUpload {
             $pendingExport = $PendingExports |
                 Where-Object { $_.FrameIndex -eq $frameIndex -and $_.VideoIndex -eq $videoIndex } |
                 Select-Object -First 1
-            if ($null -eq $pendingExport -or -not (Test-Path -LiteralPath $pendingExport.TiffDestination -PathType Leaf)) {
-                throw "The exported TIFF for frame $($Frames[$frameIndex]) and '$($VideoTitles[$videoIndex])' could not be found."
+            $sourcePath = ''
+            if ($null -ne $pendingExport) {
+                $sourcePathProperty = $pendingExport.PSObject.Properties['SourcePath']
+                if ($null -ne $sourcePathProperty -and
+                    -not [string]::IsNullOrWhiteSpace([string]$sourcePathProperty.Value)) {
+                    $sourcePath = [string]$sourcePathProperty.Value
+                }
+                else {
+                    $destinationPropertyName = if ($ImageFormat -eq 'tiff') { 'TiffDestination' } else { 'PngDestination' }
+                    $destinationProperty = $pendingExport.PSObject.Properties[$destinationPropertyName]
+                    if ($null -ne $destinationProperty) {
+                        $sourcePath = [string]$destinationProperty.Value
+                    }
+                }
+            }
+            if ([string]::IsNullOrWhiteSpace($sourcePath) -or
+                -not (Test-Path -LiteralPath $sourcePath -PathType Leaf)) {
+                throw "The $($ImageFormat.ToUpperInvariant()) image for frame $($Frames[$frameIndex]) and '$($VideoTitles[$videoIndex])' could not be found."
             }
 
-            $stagedFile = Join-Path $stagingDirectory ('{0}_{1}_{2}.tiff' -f $columnPrefix, $safeTitle, $Frames[$frameIndex])
+            $sourceExtension = [System.IO.Path]::GetExtension($sourcePath)
+            $sourceFormat = if ($sourceExtension -match '^(?i)\.png$') { 'png' } elseif ($sourceExtension -match '^(?i)\.(tif|tiff)$') { 'tiff' } else { '' }
+            if ($sourceFormat -ne $ImageFormat) {
+                throw "Image '$sourcePath' is not in the expected $($ImageFormat.ToUpperInvariant()) format."
+            }
+            $stagedExtension = if ($ImageFormat -eq 'png') { '.png' } else { '.tiff' }
+            $stagedFile = Join-Path $stagingDirectory ('{0}_{1}_{2}{3}' -f $columnPrefix, $safeTitle, $Frames[$frameIndex], $stagedExtension)
             try {
-                New-Item -ItemType HardLink -Path $stagedFile -Target $pendingExport.TiffDestination -ErrorAction Stop | Out-Null
+                New-Item -ItemType HardLink -Path $stagedFile -Target $sourcePath -ErrorAction Stop | Out-Null
             }
             catch {
-                Copy-Item -LiteralPath $pendingExport.TiffDestination -Destination $stagedFile -ErrorAction Stop
+                Copy-Item -LiteralPath $sourcePath -Destination $stagedFile -ErrorAction Stop
             }
             $stagedFiles += $stagedFile
         }
@@ -792,6 +939,7 @@ function Start-SlowPicsBrowserUiUpload {
     $driverProcess = $null
     $sessionCreated = $false
     $comparisonUrl = $null
+    $leaveBrowserOpen = $false
     try {
         $browserName = 'Mozilla Firefox'
         $driverName = 'geckodriver'
@@ -869,13 +1017,27 @@ function Start-SlowPicsBrowserUiUpload {
         if ($null -ne $firefoxPath) {
             $browserCapabilities['moz:firefoxOptions'] = @{
                 binary = $browserPath
-                prefs = @{ 'browser.privatebrowsing.autostart' = $true }
+                prefs = @{
+                    'browser.privatebrowsing.autostart' = $true
+                    'app.update.enabled' = $false
+                    'app.update.auto' = $false
+                    'app.update.background.enabled' = $false
+                    'app.update.service.enabled' = $false
+                    'browser.shell.checkDefaultBrowser' = $false
+                    'toolkit.telemetry.reportingpolicy.firstRun' = $false
+                }
             }
         }
         else {
             $browserCapabilities['goog:chromeOptions'] = @{
                 binary = $browserPath
-                args = @('--incognito', '--no-first-run', '--no-default-browser-check')
+                args = @(
+                    '--incognito',
+                    '--no-first-run',
+                    '--no-default-browser-check',
+                    '--disable-background-networking',
+                    '--disable-component-update'
+                )
             }
         }
         $capabilities = @{
@@ -934,12 +1096,15 @@ return {
 
         $null = Set-SlowPicsWebDriverInput -Selector '#collectionName' -Value $CollectionName
         Set-SlowPicsWebDriverSelect -Index 0 -Value 'LINK_ONLY'
-        Set-SlowPicsWebDriverSelect -Index 1 -Value 'image/webp'
+        if ($ImageFormat -eq 'tiff') {
+            Set-SlowPicsWebDriverSelect -Index 1 -Value 'image/webp'
+        }
         $optimizeElement = Find-SlowPicsWebDriverElement -Using 'css selector' -Value '#optimize-images'
         $optimizeState = Invoke-SlowPicsWebDriverScript -Script @'
 return document.querySelector('#optimize-images')?.checked;
 '@
-        if (-not $optimizeState) {
+        $shouldOptimize = $ImageFormat -eq 'tiff'
+        if ([bool]$optimizeState -ne $shouldOptimize) {
             $null = Invoke-SlowPicsWebDriver -Method 'POST' `
                 -Path ("/session/{0}/element/{1}/click" -f $script:slowPicsWebDriverSessionId, $optimizeElement) `
                 -Body @{}
@@ -965,11 +1130,12 @@ return {
 '@
         if ($formState.collectionName -ne $CollectionName -or
             $formState.visibility -ne 'LINK_ONLY' -or
-            $formState.format -ne 'image/webp' -or
-            -not $formState.optimize -or
+            ($ImageFormat -eq 'tiff' -and $formState.format -ne 'image/webp') -or
+            ($ImageFormat -eq 'png' -and $formState.format -eq 'image/webp') -or
+            [bool]$formState.optimize -ne $shouldOptimize -or
             $formState.fileCount -ne $stagedFiles.Count) {
             $diagnostic = ConvertTo-Json -InputObject $formState -Depth 10 -Compress
-            throw "The visible slow.pics form did not retain the requested title, visibility, WebP optimization, or TIFF selection. Observed form state: $diagnostic"
+            throw "The visible slow.pics form did not retain the requested title, visibility, image format settings, or selected files. Observed form state: $diagnostic"
         }
         for ($videoIndex = 0; $videoIndex -lt $VideoTitles.Count; $videoIndex++) {
             if ($formState.columns[$videoIndex] -ne $VideoTitles[$videoIndex]) {
@@ -982,7 +1148,42 @@ return {
             }
         }
 
-        Write-Host 'Verified the comparison title, frame rows, video columns, link-only visibility, WebP format, and optimization setting.' -ForegroundColor Cyan
+        $formatDescription = if ($ImageFormat -eq 'tiff') { 'WebP conversion and optimization' } else { 'original PNGs without optimization' }
+        Write-Host "Verified the comparison title, frame rows, video columns, link-only visibility, $formatDescription, and selected images." -ForegroundColor Cyan
+        if ($PreviewOnly) {
+            $previewButton = Find-SlowPicsWebDriverElement -Using 'xpath' -Value "//button[normalize-space(.)='View without uploading']"
+            $null = Invoke-SlowPicsWebDriver -Method 'POST' `
+                -Path ("/session/{0}/element/{1}/click" -f $script:slowPicsWebDriverSessionId, $previewButton) `
+                -Body @{}
+            $previewState = $null
+            $lastPreviewState = $null
+            for ($attempt = 0; $attempt -lt 120; $attempt++) {
+                $lastPreviewState = Invoke-SlowPicsWebDriverScript -Script @'
+return {
+    url: location.href,
+    title: document.title,
+    text: (document.body && document.body.innerText || '').slice(0, 1000)
+};
+'@
+                if ($lastPreviewState.url -match '(?i)^https://slow\.pics/c/preview(?:[-/]|$)') {
+                    $previewState = $lastPreviewState
+                    break
+                }
+                Start-Sleep -Milliseconds 500
+            }
+            if ($null -eq $previewState) {
+                throw "slow.pics did not open its online preview within 60 seconds. Current page title: $($lastPreviewState.title); URL: $($lastPreviewState.url)."
+            }
+            if ($previewState.url -notmatch '(?i)^https://slow\.pics/c/preview(?:[-/]|$)' -or
+                $previewState.title -match '(?i)access denied|error 1006') {
+                throw "slow.pics did not open its online preview. Current page title: $($previewState.title)."
+            }
+            Write-Host "Opened the slow.pics preview in the private $browserName window. The preview browser will remain open." -ForegroundColor Cyan
+            Remove-Item -LiteralPath $stagingDirectory -Recurse -Force -ErrorAction Stop
+            $leaveBrowserOpen = $true
+            return $previewState.url
+        }
+
         $uploadButton = Find-SlowPicsWebDriverElement -Using 'xpath' -Value "//button[normalize-space(.)='Upload comparisons']"
         $null = Invoke-SlowPicsWebDriver -Method 'POST' `
             -Path ("/session/{0}/element/{1}/click" -f $script:slowPicsWebDriverSessionId, $uploadButton) `
@@ -1013,8 +1214,14 @@ return {
 
             if (($attempt % 10) -eq 0) {
                 $percent = [Math]::Min(99, [int](100 * ($attempt + 1) / 900))
+                $progressStatus = if ($ImageFormat -eq 'tiff') {
+                    'Waiting for TIFF uploads and WebP conversion'
+                }
+                else {
+                    'Waiting for PNG uploads'
+                }
                 Write-Progress -Activity 'Uploading comparison through slow.pics browser UI' `
-                    -Status 'Waiting for TIFF uploads and WebP conversion' `
+                    -Status $progressStatus `
                     -PercentComplete $percent
             }
         }
@@ -1022,9 +1229,9 @@ return {
 
         if ([string]::IsNullOrWhiteSpace($comparisonUrl)) {
             if (-not [string]::IsNullOrWhiteSpace($completionError)) {
-                throw "The browser session ended before FrameKurabe could read the comparison URL. The upload may have completed; check the Firefox window and your slow.pics uploads. Staged TIFFs were retained at: $stagingDirectory. Browser error: $completionError"
+                throw "The browser session ended before FrameKurabe could read the comparison URL. The upload may have completed; check the $browserName window and your slow.pics uploads. Staged images were retained at: $stagingDirectory. Browser error: $completionError"
             }
-            throw "slow.pics did not confirm completion. Review the Firefox window. The staged TIFFs were retained at: $stagingDirectory"
+            throw "slow.pics did not confirm completion. Review the $browserName window. The staged images were retained at: $stagingDirectory"
         }
 
         Remove-Item -LiteralPath $stagingDirectory -Recurse -Force -ErrorAction Stop
@@ -1032,11 +1239,11 @@ return {
         return $comparisonUrl
     }
     catch {
-        Write-Host "Browser upload failed. The staged TIFFs were retained at: $stagingDirectory" -ForegroundColor Red
+        Write-Host "Browser upload failed. The staged images were retained at: $stagingDirectory" -ForegroundColor Red
         throw
     }
     finally {
-        if ($sessionCreated) {
+        if ($sessionCreated -and -not $leaveBrowserOpen) {
             try {
                 $null = Invoke-SlowPicsWebDriver -Method 'DELETE' `
                     -Path ("/session/{0}" -f $script:slowPicsWebDriverSessionId) -Body $null
@@ -1048,7 +1255,7 @@ return {
             }
             $script:slowPicsWebDriverSessionId = $null
         }
-        if ($null -ne $driverProcess) {
+        if ($null -ne $driverProcess -and -not $leaveBrowserOpen) {
             $driverProcess.Refresh()
             if (-not $driverProcess.HasExited) {
                 Stop-Process -Id $driverProcess.Id -ErrorAction Stop
@@ -1056,6 +1263,45 @@ return {
             $driverProcess.Dispose()
         }
     }
+}
+
+function Invoke-SlowPicsComparison {
+    param(
+        [string]$OutputPath,
+        [string]$CollectionName,
+        [string[]]$VideoTitles,
+        [int[]]$Frames,
+        [object[]]$PendingExports,
+        [ValidateSet('png', 'tiff')]
+        [string]$ImageFormat = 'tiff',
+        [switch]$PreviewWithPng,
+        [switch]$PreviewFirst
+    )
+
+    if ($PreviewFirst) {
+        $previewImageFormat = if ($PreviewWithPng) { 'png' } else { $ImageFormat }
+        $previewUrl = Start-SlowPicsBrowserUiUpload `
+            -OutputPath $OutputPath `
+            -CollectionName $CollectionName `
+            -VideoTitles $VideoTitles `
+            -Frames $Frames `
+            -PendingExports $PendingExports `
+            -ImageFormat $previewImageFormat `
+            -PreviewOnly
+
+        if (-not (Read-YesNo 'Upload this comparison permanently to slow.pics now? (y/n)')) {
+            Write-Host 'The online preview remains open in the browser. No permanent comparison was uploaded.' -ForegroundColor Cyan
+            return $previewUrl
+        }
+    }
+
+    return Start-SlowPicsBrowserUiUpload `
+        -OutputPath $OutputPath `
+        -CollectionName $CollectionName `
+        -VideoTitles $VideoTitles `
+        -Frames $Frames `
+        -PendingExports $PendingExports `
+        -ImageFormat $ImageFormat
 }
 
 function Start-PixhostBrowserUpload {
@@ -1993,7 +2239,7 @@ function Start-ComparisonPlayer {
 }
 
 $workflowMode = Read-WorkflowMode
-if ($workflowMode -ne 'pixhost-upload') {
+if ($workflowMode -notin @('pixhost-upload', 'slowpics-upload', 'slowpics-preview')) {
     if (-not (Test-Path -LiteralPath $ffmpegPath -PathType Leaf)) {
         throw "ffmpeg.exe was not found in the tools folder: $ffmpegPath"
     }
@@ -2019,7 +2265,7 @@ if ([string]::IsNullOrWhiteSpace($defaultOutputPath)) {
 
 $previewDirectory = $null
 $exportTempDirectory = $null
-if ($workflowMode -ne 'pixhost-upload') {
+if ($workflowMode -notin @('pixhost-upload', 'slowpics-upload', 'slowpics-preview')) {
     $previewDirectory = Join-Path ([System.IO.Path]::GetTempPath()) ('FrameKurabe_' + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $previewDirectory | Out-Null
     $exportTempDirectory = Join-Path ([System.IO.Path]::GetTempPath()) ('FrameKurabeExport_' + [guid]::NewGuid().ToString('N'))
@@ -2036,6 +2282,12 @@ try {
     elseif ($workflowMode -eq 'pixhost-export') {
         Write-Host 'PNG export mode: exports selected frames from one video for Pixhost.'
     }
+    elseif ($workflowMode -eq 'slowpics-upload') {
+        Write-Host 'slow.pics upload mode: uploads comparisons from existing screenshot folders.'
+    }
+    elseif ($workflowMode -eq 'slowpics-preview') {
+        Write-Host 'slow.pics preview mode: previews comparisons from existing screenshot folders.'
+    }
     else {
         Write-Host 'Pixhost upload mode: uploads images from an existing folder.'
     }
@@ -2045,6 +2297,31 @@ try {
         $pixhostDirectory = Read-PixhostImageDirectory -DefaultDirectory $null
         $pixhostImageFiles = @(Get-PixhostImageFiles -Directory $pixhostDirectory)
         Invoke-PixhostImageUpload -ImageFiles ([System.IO.FileInfo[]]$pixhostImageFiles)
+        return
+    }
+
+    if ($workflowMode -eq 'slowpics-upload' -or $workflowMode -eq 'slowpics-preview') {
+        $slowPicsComparisons = @(Read-SlowPicsComparisons)
+        foreach ($slowPicsComparison in $slowPicsComparisons) {
+            Write-Host ''
+            Write-Host "Preparing '$($slowPicsComparison.CollectionName)' for slow.pics..." -ForegroundColor Cyan
+            $comparisonUrl = Invoke-SlowPicsComparison `
+                -OutputPath $null `
+                -CollectionName $slowPicsComparison.CollectionName `
+                -VideoTitles $slowPicsComparison.VideoTitles `
+                -Frames $slowPicsComparison.Frames `
+                -PendingExports $slowPicsComparison.PendingExports `
+                -ImageFormat $slowPicsComparison.ImageFormat `
+                -PreviewFirst:($workflowMode -eq 'slowpics-preview')
+            if (-not [string]::IsNullOrWhiteSpace($comparisonUrl)) {
+                if ($comparisonUrl -match '/c/preview(?:[-/]|$)') {
+                    Write-Host "Preview opened: $comparisonUrl" -ForegroundColor Green
+                }
+                else {
+                    Write-Host "slow.pics comparison uploaded: $comparisonUrl" -ForegroundColor Green
+                }
+            }
+        }
         return
     }
 
@@ -2429,22 +2706,30 @@ try {
         }
 
         Write-Host ''
-        Write-Host 'Opening slow.pics in a private browser and uploading through its visible form...' -ForegroundColor Cyan
+        $previewFirst = Read-YesNo 'Open an online preview before permanent upload? (y/n)'
+        Write-Host 'Opening slow.pics in a private browser...' -ForegroundColor Cyan
         try {
-            $comparisonUrl = Start-SlowPicsBrowserUiUpload `
+            $comparisonUrl = Invoke-SlowPicsComparison `
                 -CollectionName $collectionName `
                 -VideoTitles ([string[]]$videoTitles) `
                 -OutputPath $outputPath `
                 -Frames ([int[]]$frames) `
-                -PendingExports @($pendingExports)
+                -PendingExports @($pendingExports) `
+                -ImageFormat 'tiff' `
+                -PreviewWithPng `
+                -PreviewFirst:$previewFirst
         }
         catch {
             throw "slow.pics browser upload could not be completed. Exported images remain in '$outputPath'. $($_.Exception.Message)"
         }
 
-        Write-Host ''
-        Write-Host "slow.pics comparison uploaded: $comparisonUrl" -ForegroundColor Green
-        Write-Host 'Share this link to let others view the comparison.'
+        if (-not [string]::IsNullOrWhiteSpace($comparisonUrl)) {
+            Write-Host ''
+            Write-Host "slow.pics comparison or preview: $comparisonUrl" -ForegroundColor Green
+            if (-not $previewFirst -or $comparisonUrl -notmatch '/c/preview(?:[-/]|$)') {
+                Write-Host 'Share this link to let others view the comparison.'
+            }
+        }
     }
 
     if (Read-YesNo 'Upload images to Pixhost? (y/n)') {
@@ -2466,7 +2751,7 @@ catch {
     if ([string]::IsNullOrWhiteSpace($failureMessage)) {
         $failureMessage = 'An unexpected error occurred. Check the PowerShell error details.'
     }
-    $failureLabel = if ($exportsCompleted -or $workflowMode -eq 'pixhost-upload') { 'FrameKurabe failed' } else { 'Export failed' }
+    $failureLabel = if ($exportsCompleted -or $workflowMode -in @('pixhost-upload', 'slowpics-upload', 'slowpics-preview')) { 'FrameKurabe failed' } else { 'Export failed' }
     Write-Host "${failureLabel}: $failureMessage" -ForegroundColor Red
     exit 1
 }
